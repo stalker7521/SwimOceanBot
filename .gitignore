@@ -19,4 +19,3 @@ data/
 *.xlsx
 *.ipynb
 .cursor
-tests/
