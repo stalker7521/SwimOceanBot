@@ -125,6 +125,18 @@ def _km(km: float) -> str:
     return f"{km:.1f}".replace(".", ",")
 
 
+def _lon_span(min_lon: float, max_lon: float) -> tuple[float, float]:
+    """Западная и восточная граница рамки. Overpass отдаёт рамку объекта, пересекающего
+    180-й меридиан, как -179.x..179.x; такую рамку разворачиваем, и восточная граница > 180."""
+    if max_lon - min_lon > 180:
+        return max_lon, min_lon + 360
+    return min_lon, max_lon
+
+
+def _from_unwrapped(lon: float) -> float:
+    return lon - 360 if lon > 180 else lon
+
+
 def _direction(origin: tuple, target: tuple) -> str:
     bearing = calculate_initial_compass_bearing(tuple(origin), tuple(target))
     return COMPASS[int((bearing + 22.5) // 45) % 8]
@@ -152,16 +164,27 @@ class NearbyObject:
     def is_sea(self) -> bool:
         return self.kind in SEA_KINDS.values()
 
+    def _unwrapped_lon(self, origin: tuple) -> tuple[float, float, float]:
+        """(долгота пловца, западная и восточная граница рамки) в одной системе отсчёта."""
+        west, east = _lon_span(self.bbox[1], self.bbox[3])
+        lon = origin[1] + 360 if east > 180 and (west + east) / 2 - origin[1] > 180 else origin[1]
+        return lon, west, east
+
     def nearest_point(self, origin: tuple) -> tuple[float, float]:
         """Ближайшая к пловцу точка рамки объекта; у точечных объектов — сама точка."""
         if not self.bbox:
             return self.lat, self.lon
-        min_lat, min_lon, max_lat, max_lon = self.bbox
-        return min(max(origin[0], min_lat), max_lat), min(max(origin[1], min_lon), max_lon)
+        min_lat, _, max_lat, _ = self.bbox
+        lon, west, east = self._unwrapped_lon(origin)
+        return min(max(origin[0], min_lat), max_lat), _from_unwrapped(min(max(lon, west), east))
 
     def surrounds(self, origin: tuple) -> bool:
         """Пловец внутри рамки протяжённого объекта (залив, остров, архипелаг)."""
-        return bool(self.bbox) and self.nearest_point(origin) == (origin[0], origin[1])
+        if not self.bbox:
+            return False
+        min_lat, _, max_lat, _ = self.bbox
+        lon, west, east = self._unwrapped_lon(origin)
+        return min_lat <= origin[0] <= max_lat and west <= lon <= east
 
     def distance_km(self, origin: tuple) -> float:
         return geopy.distance.distance(origin, self.nearest_point(origin)).km
@@ -296,7 +319,8 @@ def _element_geometry(element: dict) -> tuple[tuple[float, float], list[float] |
     bounds = element.get("bounds")
     if bounds:
         bbox = [bounds["minlat"], bounds["minlon"], bounds["maxlat"], bounds["maxlon"]]
-        return ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2), bbox
+        west, east = _lon_span(bbox[1], bbox[3])
+        return ((bbox[0] + bbox[2]) / 2, _from_unwrapped((west + east) / 2)), bbox
     center = element.get("center")
     if center:
         return (center["lat"], center["lon"]), None

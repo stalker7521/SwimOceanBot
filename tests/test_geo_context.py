@@ -43,6 +43,27 @@ def test_inside_bbox_is_reported_as_nearby():
     assert "мы рядом" in bay.describe(VLADIVOSTOK)
 
 
+def test_bbox_across_antimeridian():
+    # Тавеуни лежит на 180-м меридиане; Overpass отдаёт его рамку как -179.9..179.8
+    bounds = {"minlat": -17.1, "minlon": -179.9, "maxlat": -16.6, "maxlon": 179.8}
+    (lat, lon), bbox = geo_context._element_geometry({"bounds": bounds})
+    assert lon == pytest.approx(179.95)
+    island = NearbyObject(name="Тавеуни", kind="остров", lat=lat, lon=lon, bbox=bbox)
+
+    for inside in ((-16.8, 179.9), (-16.8, -179.95)):
+        assert island.surrounds(inside)
+        assert island.distance_km(inside) == 0
+
+    east = (-16.8, -179.5)
+    assert not island.surrounds(east)
+    assert island.nearest_point(east)[1] == pytest.approx(-179.9)
+    assert island.distance_km(east) == pytest.approx(42.6, abs=1)
+
+    west = (-16.8, 179.5)
+    assert island.nearest_point(west) == (-16.8, 179.8)
+    assert island.distance_km(west) == pytest.approx(32, abs=1)
+
+
 def test_nearby_from_recomputes_order_for_current_point():
     west = NearbyObject(name="Западный", kind="мыс", lat=43.0, lon=131.7)
     east = NearbyObject(name="Восточный", kind="мыс", lat=43.0, lon=132.1)

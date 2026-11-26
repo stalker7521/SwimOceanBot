@@ -175,29 +175,33 @@ def get_gsheet_client():
     return client
 
 
-def load_users_from_sheet():
+def load_users_from_sheet(max_retries=3):
     global user_column_map
-    with google_lock:
-        try:
-            client = get_gsheet_client()
-            sheet = client.open_by_key(SPREADSHEET_ID).worksheet("UsersDB")
-            records = sheet.get_all_records()  # Получаем список словарей
+    for attempt in range(max_retries):
+        with google_lock:
+            try:
+                client = get_gsheet_client()
+                sheet = client.open_by_key(SPREADSHEET_ID).worksheet("UsersDB")
+                records = sheet.get_all_records()  # Получаем список словарей
 
-            new_map = {}
-            for row in records:
-                enc_tg_id = str(row.get('Telegram_ID', ''))
-                enc_name = str(row.get('Full_Name', ''))
+                new_map = {}
+                for row in records:
+                    enc_tg_id = str(row.get('Telegram_ID', ''))
+                    enc_name = str(row.get('Full_Name', ''))
 
-                if enc_tg_id and enc_name:
-                    tg_id = decrypt_data(enc_tg_id)
-                    name = decrypt_data(enc_name)
-                    if tg_id != "DECRYPTION_ERROR":
-                        new_map[tg_id] = name
+                    if enc_tg_id and enc_name:
+                        tg_id = decrypt_data(enc_tg_id)
+                        name = decrypt_data(enc_name)
+                        if tg_id != "DECRYPTION_ERROR":
+                            new_map[tg_id] = name
 
-            user_column_map = new_map
-            print(f" База пользователей загружена и расшифрована. Пользователей: {len(user_column_map)}")
-        except Exception as e:
-            print(f" Ошибка загрузки базы пользователей: {e}")
+                user_column_map = new_map
+                print(f" База пользователей загружена и расшифрована. Пользователей: {len(user_column_map)}")
+                return
+            except Exception as e:
+                print(f" Ошибка загрузки базы пользователей (попытка {attempt + 1}/{max_retries}): {e}")
+        if attempt < max_retries - 1:
+            time.sleep(10)  # ждём вне google_lock, чтобы не блокировать остальные запросы к таблице
 
 
 def get_df_from_google_sheet(sheet_name):
@@ -754,10 +758,11 @@ def _run_digest_command(message, publish: bool):
     command = "/digest_force" if publish else "/digest_preview"
     # chat_id и ID темы нужны для настройки NOTIFY_CHAT_ID и NOTIFY_THREAD_ID
     thread_id = message.message_thread_id if message.is_topic_message else None
+    what = "пост о местности (статистика уйдёт по расписанию)" if publish else "уведомления"
     try:
         bot.send_message(
             message.from_user.id,
-            f"{command}: готовлю уведомления, генерация может занять несколько минут.\n"
+            f"{command}: готовлю {what}, генерация может занять несколько минут.\n"
             f"chat_id: {message.chat.id}, thread_id: {thread_id}",
         )
     except Exception as e:
@@ -794,6 +799,9 @@ def handle_digest_force(message):
 if __name__ == '__main__':
     print("Bot is starting...")
 
+    # Фоновые потоки (синхронизация очереди) читают user_column_map, поэтому загружаем его первым
+    load_users_from_sheet()
+
     # Поток бэкапов
     backup_thread = threading.Thread(target=maintenance_job, daemon=True)
     backup_thread.start()
@@ -806,6 +814,5 @@ if __name__ == '__main__':
     digest_thread = threading.Thread(target=weekly_notifier.run_forever, daemon=True)
     digest_thread.start()
 
-    load_users_from_sheet()
     # автоматический перезапуск бота при обрыве связи
     bot.infinity_polling(timeout=10, long_polling_timeout=5)

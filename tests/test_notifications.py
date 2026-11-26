@@ -1,10 +1,13 @@
 import json
+from datetime import datetime
 
 import pytest
 
+import db
 import geo_context
 import llm_client
 import notifications
+from constants import LOCAL_TZ
 from notifications import JourneyDraft, WeeklyNotifier
 from tests.test_geo_context import make_position
 
@@ -133,6 +136,75 @@ def test_fact_check_fixed_drops_unsupported_facts(monkeypatch):
     assert draft.text == fixed_text
     assert draft.topics == ["a"]
     assert draft.sources == ["Uraga Channel"]
+
+
+def test_fact_check_fixed_with_empty_facts_keeps_none(monkeypatch):
+    fixed_text = ("Плывём дальше, фактов не будет. " * 12).strip()
+    _fake_llm(monkeypatch, json.dumps({"verdict": "fixed", "issues": ["всё выдумано"], "text": fixed_text,
+                                       "facts": []}, ensure_ascii=False))
+    draft = WeeklyNotifier.fact_check(_draft([{"fact": "a", "source": "Uraga Channel"}]), geo_context.GeoContext())
+    assert draft.topics == []
+    assert draft.sources == []
+
+
+def test_parse_fact_check_response_without_facts_key():
+    result = notifications.parse_fact_check_response('{"verdict": "ok", "text": "Пост"}')
+    assert result["facts"] is None
+
+
+def _local(*args):
+    return datetime(*args, tzinfo=LOCAL_TZ)
+
+
+@pytest.mark.parametrize("moment, slot", [
+    (_local(2026, 11, 29, 17, 59), _local(2026, 11, 22, 18, 0)),
+    (_local(2026, 11, 29, 18, 0), _local(2026, 11, 29, 18, 0)),
+    (_local(2026, 11, 30, 10, 0), _local(2026, 11, 29, 18, 0)),
+    (_local(2026, 12, 2, 12, 0), _local(2026, 11, 29, 18, 0)),
+])
+def test_last_send_slot(moment, slot):
+    assert notifications.last_send_slot(moment) == slot
+
+
+@pytest.fixture
+def temp_db(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "test.db"))
+    db.init_db()
+
+
+def _scheduled(kind):
+    with db.get_connection() as conn:
+        return conn.execute("SELECT week_key, status FROM scheduled_posts WHERE kind = ? ORDER BY id",
+                            (kind,)).fetchall()
+
+
+@pytest.mark.parametrize("moment, week_key", [
+    (_local(2026, 11, 29, 17, 59), None),
+    (_local(2026, 11, 29, 18, 0), "2026-W48"),
+    (_local(2026, 11, 30, 10, 0), "2026-W48"),  # бот лежал в воскресенье — догоняем в понедельник
+    (_local(2026, 12, 1, 10, 0), None),
+])
+def test_ensure_week_posts_schedule(temp_db, moment, week_key):
+    WeeklyNotifier.ensure_week_posts(None, moment)
+    expected = [(week_key, "pending")] if week_key else []
+    assert _scheduled(notifications.KIND_STATS) == expected
+    assert _scheduled(notifications.KIND_JOURNEY) == expected
+
+
+def test_forced_journey_suppresses_scheduled_journey_only(temp_db):
+    WeeklyNotifier._mark_journey_published("2026-W48", "sent", "пост")
+    WeeklyNotifier.ensure_week_posts(None, _local(2026, 11, 29, 18, 0))
+    assert _scheduled(notifications.KIND_STATS) == [("2026-W48", "pending")]
+    assert _scheduled(notifications.KIND_JOURNEY) == [("2026-W48", "sent")]
+    due = db.get_due_scheduled_posts("2026-11-29 18:05:00")
+    assert [post["kind"] for post in due] == [notifications.KIND_STATS]
+
+
+def test_forced_journey_closes_pending_round(temp_db):
+    WeeklyNotifier.ensure_week_posts(None, _local(2026, 11, 29, 18, 0))
+    WeeklyNotifier._mark_journey_published("2026-W48", "fallback", "запасной")
+    assert _scheduled(notifications.KIND_JOURNEY) == [("2026-W48", "fallback")]
 
 
 def _stats(days_by_name: dict[str, list[int]]) -> str:

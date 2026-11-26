@@ -11,11 +11,11 @@ from tempfile import TemporaryDirectory
 import folium
 import geopy.distance
 import pandas as pd
-import pytz
 from datetime import datetime
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
 
+from constants import LOCAL_TZ
 from settings import DEFAULT_FINISH_CAPTION, DEFAULT_START_CAPTION
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -35,9 +35,6 @@ CHROMEDRIVER_PATHS = (
     "/usr/bin/chromium-driver",
     "/usr/lib/chromium-browser/chromedriver",
 )
-
-MAP_TZ = pytz.timezone("Asia/Yekaterinburg")
-
 
 class RouteFinishedError(Exception):
     """Raised when the club has already finished every planned leg."""
@@ -262,7 +259,7 @@ def get_swim_position(
     day: pd.Timestamp | None = None,
 ) -> SwimPosition:
     if day is None:
-        day = pd.to_datetime(datetime.now(MAP_TZ).date(), dayfirst=True)
+        day = pd.to_datetime(datetime.now(LOCAL_TZ).date(), dayfirst=True)
 
     overall_distance = get_distance_at_day(meters_df, day)
     df, row_idx = get_location(locations_df, overall_distance)

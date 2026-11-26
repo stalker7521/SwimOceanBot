@@ -1,14 +1,24 @@
 import sqlite3, os, logging, json
+from contextlib import contextmanager
 from settings import DATA_DIR
 
 DB_PATH = os.path.join(DATA_DIR, 'messages_ledger.db')
 
 
+@contextmanager
 def get_connection():
-    """Создает подключение с таймаутом ожидания и авто-созданием папки"""
+    """Подключение с таймаутом ожидания и авто-созданием папки; закрывается на выходе из with"""
     os.makedirs(DATA_DIR, exist_ok=True)
     # timeout=20.0 ожидание освобождения файла до 20 секунд вместо краша
-    return sqlite3.connect(DB_PATH, timeout=20.0)
+    conn = sqlite3.connect(DB_PATH, timeout=20.0)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -202,6 +212,21 @@ def update_scheduled_post(post_id, **fields):
         cursor = conn.cursor()
         cursor.execute(f"UPDATE scheduled_posts SET {assignments} WHERE id = ?",
                        (*fields.values(), post_id))
+        conn.commit()
+
+
+def mark_scheduled_post_sent(kind, week_key, status, text, sent_at):
+    """Фиксирует ручную публикацию, чтобы планировщик не отправил уведомление этой недели повторно"""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT INTO scheduled_posts (kind, week_key, status, text, sent_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(kind, week_key) DO UPDATE SET
+                status = excluded.status,
+                text = excluded.text,
+                sent_at = excluded.sent_at
+        ''', (kind, week_key, status, text, sent_at))
         conn.commit()
 
 

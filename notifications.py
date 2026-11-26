@@ -23,10 +23,11 @@ from map_generator import RouteFinishedError, SwimPosition, generate_map_png, ge
 from settings import ADMIN_IDS, LOCATIONS_SHEET_NAME, NOTIFY_CHAT_ID, NOTIFY_THREAD_ID, WORKSHEET_NAME
 
 SEND_WEEKDAY = 6  # воскресенье
-SEND_TIME = dt_time(15, 0)
+SEND_TIME = dt_time(18, 0)
+CATCHUP_WINDOW = timedelta(hours=30)  # если бот лежал в воскресенье, догоняем до конца понедельника
 CHECK_INTERVAL_SECONDS = 5 * 60
 
-LLM_ROUND_INTERVAL = timedelta(hours=3)
+LLM_ROUND_INTERVAL = timedelta(hours=1)
 LLM_MAX_ROUNDS = 3
 GENERATION_TRIES = 2
 STATS_RETRY_INTERVAL = timedelta(minutes=30)
@@ -163,6 +164,13 @@ def week_key_for(day: date) -> str:
     return f"{year}-W{week:02d}"
 
 
+def last_send_slot(moment: datetime) -> datetime:
+    """Последний наступивший момент плановой рассылки (не позже moment)."""
+    days_back = (moment.weekday() - SEND_WEEKDAY) % 7
+    slot = datetime.combine(moment.date() - timedelta(days=days_back), SEND_TIME, moment.tzinfo)
+    return slot if slot <= moment else slot - timedelta(days=7)
+
+
 def week_bounds(week_key: str) -> tuple[date, date]:
     year, week = week_key.split("-W")
     monday = date.fromisocalendar(int(year), int(week), 1)
@@ -264,7 +272,8 @@ def parse_journey_response(raw: str) -> tuple[str, list[dict]] | None:
 
 
 def parse_fact_check_response(raw: str) -> dict | None:
-    """{"verdict", "issues", "text", "facts"} или None, если ответ не разобрался."""
+    """{"verdict", "issues", "text", "facts"} или None, если ответ не разобрался.
+    facts — None, если списка фактов в ответе нет, и [], если проверка убрала все факты."""
     data = _json_object(raw)
     if data is None:
         return None
@@ -274,8 +283,9 @@ def parse_fact_check_response(raw: str) -> dict | None:
     text = str(data.get("text", "")).strip()
     if verdict not in ("ok", "fixed") or (verdict == "fixed" and not text):
         return None
+    raw_facts = data.get("facts", data.get("topics"))
     return {"verdict": verdict, "issues": issues, "text": text,
-            "facts": _parse_facts(data.get("facts", data.get("topics")))}
+            "facts": None if raw_facts is None else _parse_facts(raw_facts)}
 
 
 def validate_post_text(text: str, min_chars: int = POST_MIN_CHARS) -> str | None:
@@ -491,7 +501,9 @@ class WeeklyNotifier:
         problem = validate_post_text(result["text"], min_chars)
         if problem:
             raise llm_client.LLMError(f"проверка фактов вернула негодный текст: {problem}")
-        facts = result["facts"] or [f for f in draft.facts if f not in unsupported]
+        facts = result["facts"]
+        if facts is None:
+            facts = [f for f in draft.facts if f not in unsupported]
         still_unsupported = find_unsupported_facts(facts, draft.articles)
         return JourneyDraft(
             text=result["text"],
@@ -607,9 +619,10 @@ class WeeklyNotifier:
     # --- планировщик --------------------------------------------------------
 
     def ensure_week_posts(self, moment: datetime):
-        if moment.weekday() != SEND_WEEKDAY or moment.time() < SEND_TIME:
+        slot = last_send_slot(moment)
+        if moment - slot > CATCHUP_WINDOW:
             return
-        week_key = week_key_for(moment.date())
+        week_key = week_key_for(slot.date())
         for kind in (KIND_STATS, KIND_JOURNEY):
             if db.create_scheduled_post(kind, week_key, format_time(moment)):
                 logging.info(f"Запланировано уведомление {kind} за {week_key}")
@@ -756,7 +769,8 @@ class WeeklyNotifier:
 
     def run_manual(self, admin_chat_id: int, publish: bool):
         """publish=False: оба текста уходят админу в личку, в память ничего не пишется.
-        publish=True: отправка в тему группы прямо сейчас, пост попадает в память."""
+        publish=True: пост о местности уходит в тему группы прямо сейчас и попадает в память,
+        а плановый пост этой недели отменяется. Статистика всегда уходит по расписанию."""
         if not self.process_lock.acquire(blocking=False):
             self.bot.send_message(admin_chat_id, "Сейчас идёт плановая рассылка, попробуйте через несколько минут.")
             return
@@ -765,20 +779,28 @@ class WeeklyNotifier:
         finally:
             self.process_lock.release()
 
+    @staticmethod
+    def _mark_journey_published(week_key: str, status: str, text: str):
+        db.mark_scheduled_post_sent(KIND_JOURNEY, week_key, status, text, format_time(now_local()))
+        logging.info(f"Пост о местности за {week_key} опубликован вручную, плановый отменён")
+
     def _run_manual(self, admin_chat_id: int, publish: bool):
         chat_id = None if publish else admin_chat_id
         week_key = week_key_for(now_local().date())
 
-        try:
-            self.send_text(self.make_stats_text(week_key), chat_id)
-        except Exception as e:
-            logging.error(f"Ручная статистика не отправлена: {e}")
-            self.bot.send_message(admin_chat_id, f"Статистика не получилась: {e}")
+        if not publish:
+            try:
+                self.send_text(self.make_stats_text(week_key), chat_id)
+            except Exception as e:
+                logging.error(f"Ручная статистика не отправлена: {e}")
+                self.bot.send_message(admin_chat_id, f"Статистика не получилась: {e}")
 
         try:
             position, meters_df, locations_df = self.load_route()
         except RouteFinishedError:
             self.send_text(ROUTE_FINISHED_TEXT, chat_id)
+            if publish:
+                self._mark_journey_published(week_key, "sent", html.escape(ROUTE_FINISHED_TEXT, quote=False))
             return
         except Exception as e:
             self.bot.send_message(admin_chat_id, f"Не удалось получить позицию на маршруте: {e}")
@@ -796,10 +818,14 @@ class WeeklyNotifier:
         except llm_client.LLMError as e:
             self.bot.send_message(admin_chat_id, f"LLM не дала годного поста, отправляю запасной: {e}")
             self.send_fallback(position, context, meters_df, locations_df, chat_id)
+            if publish:
+                self._mark_journey_published(week_key, "fallback", self.fallback_text(position, context))
             return
 
-        self.send_text(draft.message_html(), chat_id, html_mode=True)
+        message = draft.message_html()
+        self.send_text(message, chat_id, html_mode=True)
         if publish:
+            self._mark_journey_published(week_key, "sent", message)
             self.save_journey(week_key, draft)
             self.maybe_summarize()
             if draft.check_skipped:
