@@ -10,4 +10,3 @@ cryptography
 folium
 geopy
 selenium
-pytz
