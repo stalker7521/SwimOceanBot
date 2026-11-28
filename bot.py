@@ -38,6 +38,9 @@ BACKUP_INTERVAL_DAYS = 1
 BACKUP_RETENTION_DAYS = 14
 user_column_map = {}
 
+# Время (Unix), начиная с которого все сообщения должны отслеживаться базой SQLite
+LEDGER_START_TIMESTAMP = int(datetime(2026, 7, 1, tzinfo=LOCAL_TZ).timestamp())
+
 
 def create_backup():
     """Функция скачивает таблицу и сохраняет в /data"""
@@ -531,11 +534,16 @@ def handle_edited_plus_message(message):
 
         # Достаем старое значение из нашей sqlite БД
         old_number = db.get_old_meters(message.message_id, message.chat.id)
+        was_untracked = False
         if old_number is None:
-            bot.reply_to(message,
-                         "Не могу отредактировать это сообщение. Возможно, оно было написано до обновления бота. "
-                         "Напишите новые метры отдельным сообщением.")
-            return
+            if message.date >= LEDGER_START_TIMESTAMP:
+                old_number = 0
+                was_untracked = True
+            else:
+                bot.reply_to(message,
+                             "Не могу отредактировать это сообщение. Возможно, оно было написано до обновления бота. "
+                             "Напишите новые метры отдельным сообщением.")
+                return
 
         # Вычисляем разницу
         delta = new_number - old_number
@@ -543,7 +551,7 @@ def handle_edited_plus_message(message):
             # Цифры не поменялись
             return
 
-        # Записываем новое значение в локальную БД, чтобы запомнить на будущее
+        # Записываем новое значение в локальную БД
         db.save_message(message.message_id, message.chat.id, user_key, date, new_number)
 
         # Отправляем разницу и получаем словарь
@@ -553,13 +561,18 @@ def handle_edited_plus_message(message):
             bot.set_message_reaction(chat_id=message.chat.id,
                                      message_id=message.id, reaction=[ReactionTypeEmoji("✍")])
 
-            bot.reply_to(message, f'Отредактировано: {old_number} ➔ {new_number} м.')
+            if was_untracked:
+                # Если сообщение раньше не было учтено (была опечатка вроде "+ 100")
+                reply_text = f'Записано: {new_number} м.'
+            else:
+                reply_text = f'Отредактировано: {old_number} ➔ {new_number} м.'
 
             if result.get("status") == "synced":
                 workouts_count = db.get_workouts_count(user_key, date)
                 # Пишем текст только если тренировок > 1
                 if workouts_count > 1:
-                    bot.reply_to(message, f'Итого за день: {result.get("total")} м.')
+                    reply_text += f'\nИтого за день: {result["total"]} м.'
+            bot.reply_to(message, reply_text)
         else:
             bot.reply_to(message, "❌ Ошибка при сохранении изменений.")
     except Exception as e:
